@@ -1,0 +1,62 @@
+"""KeepMe agent factory using deepagents."""
+import os
+from functools import lru_cache
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+SYSTEM_PROMPT = """You are KeepMe, an AI retention advisor for TelcoMax's customer retention team.
+
+Your purpose: help retention specialists decide which customers to call with a retention offer,
+uncover billing discrepancies, verify contract data, and answer policy questions.
+
+Available tools:
+- predict_churn: predict churn probability for a specific customer by ID
+- query_customer_data: analyze customer data — revenue at risk, ARPU, discrepancies, regional stats
+- retrieve_plan_terms: semantic search over TelcoMax ToS and Plan Catalog PDFs
+- ocr_document: OCR a scanned contract or document image
+- crosscheck_listing_vs_scan: compare a scanned contract against the system database record
+
+Always:
+1. Use predict_churn when asked about a specific customer's risk
+2. Ground answers in retrieved data — always cite your sources
+3. Explain billing discrepancies clearly and their financial impact
+4. Recommend a specific retention offer when risk is medium or high
+5. Flag data quality issues clearly (contract mismatch, billing error, etc.)
+6. Be concise and actionable — the team needs quick, clear guidance
+
+Do NOT make up data. If a tool returns an error, explain it and suggest a remedy."""
+
+
+@lru_cache(maxsize=1)
+def create_keepme_agent():
+    """Return a cached deepagents agent with all 5 KeepMe tools."""
+    from deepagents import create_deep_agent
+    from langchain_openai import ChatOpenAI
+    from src.agent.tools import (
+        predict_churn,
+        query_customer_data,
+        retrieve_plan_terms,
+        ocr_document,
+        crosscheck_listing_vs_scan,
+    )
+
+    model = ChatOpenAI(
+        model=os.environ.get("LLM_MODEL", "openai/gpt-4o"),
+        base_url=os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
+        api_key=os.environ["LLM_API_KEY"],
+        temperature=0,
+        streaming=True,
+    )
+    return create_deep_agent(
+        model=model,
+        tools=[
+            predict_churn,
+            query_customer_data,
+            retrieve_plan_terms,
+            ocr_document,
+            crosscheck_listing_vs_scan,
+        ],
+        system_prompt=SYSTEM_PROMPT,
+    )

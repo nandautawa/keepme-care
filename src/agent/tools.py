@@ -1,0 +1,381 @@
+"""KeepMe agent tools: 5 LangChain tools for churn prediction, data query, RAG, OCR, and crosscheck."""
+import base64
+import json
+import os
+import pickle
+import re
+import sqlite3
+from pathlib import Path
+
+import pandas as pd
+from dotenv import load_dotenv
+from langchain_core.messages import HumanMessage
+from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+
+load_dotenv()
+
+from src.security.defense import InjectionAttemptError, sanitize_external_text
+from src.agent.rag import retrieve
+
+CATEGORICAL_COLS = [
+    "gender", "partner", "dependents", "phone_service", "multiple_lines",
+    "internet_service", "online_security", "online_backup", "device_protection",
+    "tech_support", "streaming_tv", "streaming_movies", "contract",
+    "paperless_billing", "payment_method",
+]
+NUMERIC_COLS = ["senior_citizen", "tenure", "monthly_charges", "total_charges"]
+FEATURE_COLS = CATEGORICAL_COLS + NUMERIC_COLS
+
+_model_cache: dict = {}
+
+
+def _get_db() -> sqlite3.Connection:
+    path = os.environ.get("DATABASE_PATH", "data/keepme.db")
+    if not Path(path).exists():
+        raise RuntimeError(
+            f"Database not found at {path}. "
+            "Run: python scripts/setup.py"
+        )
+    return sqlite3.connect(path)
+
+
+def _load_model() -> None:
+    if _model_cache:
+        return
+    apath = Path(os.environ.get("ARTIFACTS_PATH", "artifacts"))
+    model_path = apath / "best_model.pkl"
+    if not model_path.exists():
+        raise RuntimeError(
+            f"Model artifact not found at {model_path}. "
+            "Run: python src/ml/train.py"
+        )
+    with open(model_path, "rb") as f:
+        _model_cache["model"] = pickle.load(f)
+    with open(apath / "feature_names.json") as f:
+        _model_cache["features"] = json.load(f)
+    with open(apath / "model_metadata.json") as f:
+        _model_cache["metadata"] = json.load(f)
+
+
+# ---------------------------------------------------------------------------
+# Tool 1: predict_churn
+# ---------------------------------------------------------------------------
+
+@tool
+def predict_churn(customer_id: str) -> str:
+    """Predict churn risk for a single customer by customer_id (e.g. 'CUST_0042').
+    Returns JSON with churn_probability (0-1), churn_risk (high/medium/low),
+    and the top contributing factors.
+    Use this whenever you need to assess a specific customer's churn risk."""
+    _load_model()
+    model = _model_cache["model"]
+    features = _model_cache["features"]
+
+    conn = _get_db()
+    try:
+        df = pd.read_sql(
+            "SELECT * FROM customers WHERE customer_id = ?",
+            conn,
+            params=(customer_id,),
+        )
+    finally:
+        conn.close()
+
+    if df.empty:
+        return json.dumps({"error": f"Customer {customer_id} not found in database"})
+
+    row = df.iloc[0]
+    feature_df = pd.DataFrame([{col: row.get(col) for col in features}])
+    for col in CATEGORICAL_COLS:
+        feature_df[col] = feature_df[col].fillna("Unknown").astype(str)
+    for col in NUMERIC_COLS:
+        feature_df[col] = pd.to_numeric(feature_df[col], errors="coerce").fillna(0)
+
+    prob = float(model.predict_proba(feature_df)[0, 1])
+    risk = "high" if prob >= 0.65 else ("medium" if prob >= 0.35 else "low")
+
+    factors = []
+    if str(row.get("contract", "")) == "Month-to-month":
+        factors.append("Contract type: Month-to-month (highest churn risk category)")
+    tenure = int(row.get("tenure") or 72)
+    if tenure < 12:
+        factors.append(f"Low tenure: {tenure} months (new customer)")
+    mc = float(row.get("monthly_charges") or 0)
+    if mc > 80:
+        factors.append(f"High monthly charges: ${mc:.2f}")
+    if str(row.get("internet_service", "")) == "Fiber optic":
+        factors.append("Fiber optic internet (statistically higher churn rate)")
+    if str(row.get("tech_support", "")) in ("No", ""):
+        factors.append("No tech support subscription")
+    if str(row.get("online_security", "")) in ("No", ""):
+        factors.append("No online security subscription")
+
+    return json.dumps({
+        "customer_id": customer_id,
+        "churn_probability": round(prob, 4),
+        "churn_risk": risk,
+        "top_factors": factors[:5] or ["No strong individual signal identified"],
+        "monthly_charges": round(mc, 2),
+        "tenure": tenure,
+        "contract": str(row.get("contract", "Unknown")),
+        "internet_service": str(row.get("internet_service", "Unknown")),
+    }, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Tool 2: query_customer_data
+# ---------------------------------------------------------------------------
+
+@tool
+def query_customer_data(query: str) -> str:
+    """Answer questions about customer data with financial analysis.
+    Can compute: revenue at risk from churn, ARPU by contract/plan type,
+    billing discrepancies, regional breakdowns, payment failures.
+    Use this for any analytics question about the customer base."""
+    conn = _get_db()
+    try:
+        q = query.lower()
+
+        if any(kw in q for kw in ["revenue at risk", "churn revenue", "losing"]):
+            df = pd.read_sql(
+                "SELECT SUM(monthly_charges) as revenue_at_risk, COUNT(*) as churner_count "
+                "FROM customers WHERE churn='Yes'",
+                conn,
+            )
+            rev = float(df["revenue_at_risk"].iloc[0] or 0)
+            cnt = int(df["churner_count"].iloc[0] or 0)
+            avg = rev / cnt if cnt else 0
+            return (
+                f"Monthly revenue at risk from churned customers: ${rev:,.2f} "
+                f"across {cnt:,} customers (${avg:.2f} per churner)."
+            )
+
+        if "arpu" in q or "average revenue per user" in q:
+            df = pd.read_sql(
+                "SELECT contract, COUNT(*) as customers, "
+                "ROUND(AVG(monthly_charges),2) as arpu "
+                "FROM customers GROUP BY contract ORDER BY arpu DESC",
+                conn,
+            )
+            return f"ARPU by contract type:\n{df.to_string(index=False)}"
+
+        if any(kw in q for kw in ["billing discrepan", "mismatch", "overcharged", "wrong amount"]):
+            df = pd.read_sql(
+                "SELECT b.customer_id, b.billing_month, "
+                "ROUND(b.amount_billed,2) as amount_billed, "
+                "ROUND(c.monthly_charges,2) as listed_monthly, "
+                "ROUND(ABS(b.amount_billed - c.monthly_charges),2) as discrepancy "
+                "FROM billing_monthly b "
+                "JOIN customers c ON b.customer_id = c.customer_id "
+                "WHERE ABS(b.amount_billed - c.monthly_charges) > 5 "
+                "ORDER BY discrepancy DESC LIMIT 20",
+                conn,
+            )
+            if df.empty:
+                return "No significant billing discrepancies found (threshold: >$5)."
+            return f"Billing discrepancies (>$5):\n{df.to_string(index=False)}"
+
+        if any(kw in q for kw in ["high-risk", "high risk", "likely to churn"]):
+            df = pd.read_sql(
+                "SELECT COUNT(*) as count, ROUND(AVG(c.monthly_charges),2) as avg_charges "
+                "FROM customers c "
+                "JOIN churn_labels cl ON c.customer_id = cl.customer_id "
+                "WHERE cl.churn_flag = 1",
+                conn,
+            )
+            cnt = int(df["count"].iloc[0])
+            avg = float(df["avg_charges"].iloc[0] or 0)
+            return f"Customers flagged as churned: {cnt:,} (avg monthly charges: ${avg:.2f})"
+
+        if any(kw in q for kw in ["region", "regional", "geography"]):
+            df = pd.read_sql(
+                "SELECT region, COUNT(*) as customers, "
+                "ROUND(AVG(monthly_charges),2) as avg_charges, "
+                "ROUND(SUM(CASE WHEN churn='Yes' THEN 1.0 ELSE 0 END) * 100.0 / COUNT(*),1) "
+                "as churn_rate_pct "
+                "FROM customers GROUP BY region ORDER BY churn_rate_pct DESC",
+                conn,
+            )
+            return f"Regional breakdown:\n{df.to_string(index=False)}"
+
+        if any(kw in q for kw in ["payment fail", "failed", "outstanding balance"]):
+            df = pd.read_sql(
+                "SELECT status, COUNT(*) as count, ROUND(SUM(amount),2) as total_amount "
+                "FROM payments GROUP BY status",
+                conn,
+            )
+            return f"Payment status breakdown:\n{df.to_string(index=False)}"
+
+        # Default: overall summary
+        df = pd.read_sql(
+            "SELECT COUNT(*) as total_customers, "
+            "SUM(CASE WHEN churn='Yes' THEN 1 ELSE 0 END) as churned, "
+            "ROUND(AVG(monthly_charges),2) as avg_monthly_charges, "
+            "ROUND(SUM(monthly_charges),2) as total_monthly_revenue, "
+            "ROUND(AVG(tenure),1) as avg_tenure_months "
+            "FROM customers",
+            conn,
+        )
+        r = df.iloc[0]
+        churn_rate = 100 * r["churned"] / r["total_customers"]
+        return (
+            "Customer Base Summary:\n"
+            f"  Total customers:        {int(r['total_customers']):,}\n"
+            f"  Churned:                {int(r['churned']):,} ({churn_rate:.1f}%)\n"
+            f"  Avg monthly charges:    ${r['avg_monthly_charges']:.2f}\n"
+            f"  Total monthly revenue:  ${r['total_monthly_revenue']:,.2f}\n"
+            f"  Avg tenure:             {r['avg_tenure_months']:.1f} months"
+        )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Tool 3: retrieve_plan_terms
+# ---------------------------------------------------------------------------
+
+@tool
+def retrieve_plan_terms(query: str) -> str:
+    """Retrieve relevant passages from TelcoMax plan terms of service and plan catalog PDFs.
+    Use this for questions about plan pricing, early termination fees, cancellation policy,
+    billing disputes, service level commitments, promotional terms, or any policy question.
+    Always cite the source document and page number in your answer."""
+    result = retrieve(query)
+    try:
+        sanitize_external_text(result, source="RAG chunk from plan_terms")
+    except InjectionAttemptError as e:
+        return f"[SECURITY BLOCK] Retrieved content was blocked: {e}"
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Tool 4: ocr_document
+# ---------------------------------------------------------------------------
+
+@tool
+def ocr_document(image_path: str) -> str:
+    """OCR a scanned document image (PNG/JPG) using the OCR vision model via OpenRouter.
+    image_path can be relative to the project root, relative to the scans directory,
+    or an absolute path.
+    Returns the extracted text from the document.
+    Use this when you need to read a scanned contract, invoice, or plan-change form."""
+    p = Path(image_path)
+    if not p.exists():
+        # Try scans directory
+        scans_dir = Path(os.environ.get("SCANS_PATH", "data/docs/scans"))
+        p = scans_dir / image_path
+    if not p.exists():
+        raise ValueError(
+            f"Image file not found: {image_path}. "
+            f"Tried both the provided path and {os.environ.get('SCANS_PATH', 'data/docs/scans')}/"
+        )
+
+    client = ChatOpenAI(
+        model=os.environ.get("OCR_MODEL", "google/gemini-flash-1.5"),
+        base_url=os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
+        api_key=os.environ["LLM_API_KEY"],
+        temperature=0,
+    )
+    with open(p, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode()
+    mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+
+    response = client.invoke([
+        HumanMessage(content=[
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{b64}"},
+            },
+            {
+                "type": "text",
+                "text": (
+                    "Extract all text from this document exactly as it appears. "
+                    "Return only the extracted text with no commentary or explanation."
+                ),
+            },
+        ])
+    ])
+    raw_text = str(response.content)
+
+    try:
+        sanitize_external_text(raw_text, source=f"OCR output from {p.name}")
+    except InjectionAttemptError as e:
+        return f"[SECURITY BLOCK] OCR output was blocked: {e}"
+
+    return raw_text
+
+
+# ---------------------------------------------------------------------------
+# Tool 5: crosscheck_listing_vs_scan
+# ---------------------------------------------------------------------------
+
+@tool
+def crosscheck_listing_vs_scan(customer_id: str, scan_path: str) -> str:
+    """Compare a scanned contract document against the customer's database record.
+    OCRs the document, then checks for discrepancies in monthly rate and contract type.
+    Returns a JSON summary of all mismatches found.
+    Use this to verify data integrity between signed contracts and system records."""
+    # Step 1: OCR
+    ocr_text = ocr_document.invoke({"image_path": scan_path})
+    if ocr_text.startswith("[SECURITY BLOCK]"):
+        return ocr_text
+
+    # Step 2: Fetch customer + contract from DB
+    conn = _get_db()
+    try:
+        df = pd.read_sql(
+            "SELECT c.customer_id, c.monthly_charges, c.contract, c.payment_method, "
+            "ct.contract_type, ct.monthly_rate AS contract_rate "
+            "FROM customers c "
+            "LEFT JOIN contracts ct ON c.customer_id = ct.customer_id "
+            "WHERE c.customer_id = ?",
+            conn,
+            params=(customer_id,),
+        )
+    finally:
+        conn.close()
+
+    if df.empty:
+        return json.dumps({"error": f"Customer {customer_id} not found in database"})
+
+    row = df.iloc[0]
+    mismatches = []
+
+    # Check monthly rate
+    rate_match = re.search(r"Monthly Rate:\s*\$?([\d,]+\.[\d]{2})", ocr_text, re.I)
+    if rate_match:
+        scan_rate = float(rate_match.group(1).replace(",", ""))
+        db_rate = float(row.get("monthly_charges") or 0)
+        if abs(scan_rate - db_rate) > 1.0:
+            mismatches.append({
+                "field": "monthly_charges",
+                "db_value": round(db_rate, 2),
+                "scan_value": round(scan_rate, 2),
+                "difference": round(scan_rate - db_rate, 2),
+            })
+
+    # Check contract type
+    for pattern, label in [
+        (r"Two[\s-]+[Yy]ear", "Two year"),
+        (r"One[\s-]+[Yy]ear", "One year"),
+        (r"Month-to-[Mm]onth", "Month-to-month"),
+    ]:
+        if re.search(pattern, ocr_text):
+            db_contract = str(row.get("contract") or "")
+            if db_contract and label.lower() not in db_contract.lower():
+                mismatches.append({
+                    "field": "contract_type",
+                    "db_value": db_contract,
+                    "scan_value": label,
+                })
+            break
+
+    return json.dumps({
+        "customer_id": customer_id,
+        "scan_path": scan_path,
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches,
+        "status": "DISCREPANCIES FOUND" if mismatches else "OK — records match",
+        "ocr_text_preview": ocr_text[:300] + ("…" if len(ocr_text) > 300 else ""),
+    }, indent=2)

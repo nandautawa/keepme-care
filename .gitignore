@@ -1,0 +1,35 @@
+# Ruflo local secrets and runtime data
+.env
+.env.local
+.env.*.local
+.claude-flow/data/
+.claude-flow/logs/
+.claude-flow/sessions/
+.claude
+.agents
+
+# Project runtime artifacts (generated, not committed)
+data/raw/
+data/docs/
+data/vectorstore/
+data/keepme.db
+artifacts/
+mlruns/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+*.pkl
+*.so
+
+# Streamlit
+.streamlit/
+
+# Tests
+.pytest_cache/
+htmlcov/
+.coverage
