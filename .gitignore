@@ -7,6 +7,7 @@
 .claude-flow/sessions/
 .claude
 .agents
+.CLAUDE.md
 
 # Project runtime artifacts (generated, not committed)
 data/raw/
