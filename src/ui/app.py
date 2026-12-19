@@ -1,8 +1,10 @@
 """KeepMe Streamlit UI — streaming chat with live tool-call display."""
 import json
 import os
+import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 import streamlit as st
@@ -15,6 +17,26 @@ st.set_page_config(
     page_icon="📞",
     layout="wide",
 )
+
+# Hosted deploys (Fly.io, Streamlit Cloud) have no setup service: make the repo
+# root importable and generate data / train the model once per volume.
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+
+@st.cache_resource(show_spinner=False)
+def _bootstrap() -> bool:
+    if "MLFLOW_TRACKING_URI" not in os.environ:
+        (_ROOT / "mlruns").mkdir(exist_ok=True)
+        os.environ["MLFLOW_TRACKING_URI"] = f"sqlite:///{_ROOT}/mlruns/mlflow.db"
+    from scripts.setup import main as setup_main
+    setup_main()  # idempotent: skips steps whose outputs already exist
+    return True
+
+
+with st.spinner("First start: preparing data and training the model (a few minutes)…"):
+    _bootstrap()
 
 
 # ---------------------------------------------------------------------------

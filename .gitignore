@@ -8,7 +8,10 @@
 .claude
 .agents
 .CLAUDE.md
+<<<<<<< HEAD
 .claude-flow/
+=======
+>>>>>>> 38fb93889a34720b3f30dc466d77d80f69396b50
 
 # Project runtime artifacts (generated, not committed)
 data/raw/
