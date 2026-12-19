@@ -1,0 +1,18 @@
+.env
+.env.*
+!.env.example
+.venv
+.git
+.claude
+.claude-flow
+.agents
+.swarm
+.mcp.json
+.DS_Store
+__pycache__
+*.pyc
+.pytest_cache
+# regenerated on the server by scripts/setup.py
+data/
+artifacts/
+mlruns/

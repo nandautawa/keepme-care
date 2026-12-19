@@ -1,57 +1,52 @@
-# fly.toml — Fly.io deployment configuration for KeepMe
-# Deploy with: fly launch (first time) then fly deploy
+# fly.toml app configuration file generated for keepme-churn-advisor on 2026-12-19T12:19:18+07:00
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
 
-app = "keepme-churn-advisor"
-primary_region = "sjc"
+app = 'keepme-churn-advisor'
+primary_region = 'sin'
 
 [build]
-
 [env]
-  PYTHONPATH = "/app"
-  PYTHONUNBUFFERED = "1"
+  ARTIFACTS_PATH = '/data/artifacts'
+  DATABASE_PATH = '/data/keepme.db'
+  DOCS_PATH = '/data/docs/pdfs'
+  HF_HOME = '/data/hf'
+  MLFLOW_TRACKING_URI = 'sqlite:////data/mlflow.db'
+  PYTHONPATH = '/app'
+  PYTHONUNBUFFERED = '1'
+  RAW_DATA_PATH = '/data/raw'
+  SCANS_PATH = '/data/docs/scans'
+  VECTORSTORE_PATH = '/data/vectorstore'
 
-# The app service runs the Streamlit UI
-[[services]]
-  protocol = "tcp"
+[processes]
+  app = 'streamlit run src/ui/app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true'
+
+[[mounts]]
+  source = 'keepme_data'
+  destination = '/data'
+  processes = ['app']
+
+[http_service]
   internal_port = 8501
+  force_https = true
+  auto_stop_machines = 'stop'
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ['app']
 
-  [[services.ports]]
-    port = 80
-    handlers = ["http"]
-
-  [[services.ports]]
-    port = 443
-    handlers = ["tls", "http"]
-
-  [services.concurrency]
-    type = "connections"
+  [http_service.concurrency]
+    type = 'connections'
     hard_limit = 25
     soft_limit = 20
 
-  [[services.http_checks]]
-    interval = "10s"
-    timeout = "5s"
-    grace_period = "120s"
-    method = "GET"
-    path = "/_stcore/health"
+  [[http_service.checks]]
+    interval = '15s'
+    timeout = '5s'
+    grace_period = '1m30s'
+    method = 'GET'
+    path = '/_stcore/health'
 
-[processes]
-  app = "streamlit run src/ui/app.py --server.port 8501 --server.address 0.0.0.0 --server.headless true"
-
-# Fly volumes persist the generated data, model artifacts, and mlruns
-[[mounts]]
-  source = "keepme_data"
-  destination = "/app/data"
-
-[[mounts]]
-  source = "keepme_artifacts"
-  destination = "/app/artifacts"
-
-[[mounts]]
-  source = "keepme_mlruns"
-  destination = "/app/mlruns"
-
-[vm]
-  memory = "2gb"
-  cpu_kind = "shared"
+[[vm]]
+  memory = '2gb'
   cpus = 2
