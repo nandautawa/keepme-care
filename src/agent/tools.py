@@ -5,6 +5,7 @@ import os
 import pickle
 import re
 import sqlite3
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -271,31 +272,52 @@ def ocr_document(image_path: str) -> str:
             f"Tried both the provided path and {os.environ.get('SCANS_PATH', 'data/docs/scans')}/"
         )
 
-    client = ChatOpenAI(
-        model=os.environ.get("OCR_MODEL", "google/gemini-flash-1.5"),
-        base_url=os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
-        api_key=os.environ["LLM_API_KEY"],
-        temperature=0,
-    )
     with open(p, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
     mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
 
-    response = client.invoke([
-        HumanMessage(content=[
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:{mime};base64,{b64}"},
-            },
-            {
-                "type": "text",
-                "text": (
-                    "Extract all text from this document exactly as it appears. "
-                    "Return only the extracted text with no commentary or explanation."
-                ),
-            },
-        ])
+    message = HumanMessage(content=[
+        {
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime};base64,{b64}"},
+        },
+        {
+            "type": "text",
+            "text": (
+                "Extract all text from this document exactly as it appears. "
+                "Return only the extracted text with no commentary or explanation."
+            ),
+        },
     ])
+
+    # OCR_MODEL may be a comma-separated list; free models are often rate-limited
+    # (429) or overloaded (503), so try each in turn, for two rounds.
+    models = [m.strip() for m in
+              os.environ.get("OCR_MODEL", "google/gemini-flash-1.5").split(",") if m.strip()]
+    last_error: Exception | None = None
+    response = None
+    for attempt in range(2):
+        for model in models:
+            try:
+                client = ChatOpenAI(
+                    model=model,
+                    base_url=os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
+                    api_key=os.environ["LLM_API_KEY"],
+                    temperature=0,
+                    max_retries=0,
+                )
+                response = client.invoke([message])
+                break
+            except Exception as e:  # noqa: BLE001 - try the next model
+                last_error = e
+        if response is not None:
+            break
+        if attempt == 0:
+            time.sleep(5)
+    if response is None:
+        raise ValueError(
+            f"OCR failed on all models ({', '.join(models)}): {last_error}"
+        )
     raw_text = str(response.content)
 
     try:
