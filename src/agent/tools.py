@@ -271,12 +271,9 @@ def ocr_document(image_path: str) -> str:
             f"Tried both the provided path and {os.environ.get('SCANS_PATH', 'data/docs/scans')}/"
         )
 
-    client = ChatOpenAI(
-        model=os.environ.get("OCR_MODEL", "google/gemini-flash-1.5"),
-        base_url=os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
-        api_key=os.environ["LLM_API_KEY"],
-        temperature=0,
-    )
+    from src.agent.agent import make_llm
+    client = make_llm(os.environ.get("OCR_MODEL", "google/gemini-flash-1.5"))
+    
     with open(p, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
     mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"

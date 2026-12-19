@@ -25,15 +25,37 @@ Always:
 4. Recommend a specific retention offer when risk is medium or high
 5. Flag data quality issues clearly (contract mismatch, billing error, etc.)
 6. Be concise and actionable — the team needs quick, clear guidance
+7. Use only the minimum tools needed. For a single customer's churn risk, call predict_churn once and answer. Do not call retrieve_plan_terms or query_customer_data unless the user asks about policy or aggregate data.
 
 Do NOT make up data. If a tool returns an error, explain it and suggest a remedy."""
+
+
+def make_llm(model_name: str):
+    """LLM_PROVIDER=google -> Gemini langsung, selain itu -> OpenRouter/OpenAI."""
+    provider = os.environ.get("LLM_PROVIDER", "openai").lower()
+    if provider == "google":
+        from langchain_google_genai import ChatGoogleGenerativeAI
+        return ChatGoogleGenerativeAI(
+            model=model_name,
+            google_api_key=os.environ["LLM_API_KEY"],
+            thinking_level="low",
+            max_retries=2,
+            timeout=60,
+        )
+    from langchain_openai import ChatOpenAI
+    return ChatOpenAI(
+        model=model_name,
+        base_url=os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
+        api_key=os.environ["LLM_API_KEY"],
+        temperature=0,
+        streaming=True,
+    )
 
 
 @lru_cache(maxsize=1)
 def create_keepme_agent():
     """Return a cached deepagents agent with all 5 KeepMe tools."""
     from deepagents import create_deep_agent
-    from langchain_openai import ChatOpenAI
     from src.agent.tools import (
         predict_churn,
         query_customer_data,
@@ -42,13 +64,7 @@ def create_keepme_agent():
         crosscheck_listing_vs_scan,
     )
 
-    model = ChatOpenAI(
-        model=os.environ.get("LLM_MODEL", "openai/gpt-4o"),
-        base_url=os.environ.get("LLM_BASE_URL", "https://openrouter.ai/api/v1"),
-        api_key=os.environ["LLM_API_KEY"],
-        temperature=0,
-        streaming=True,
-    )
+    model = make_llm(os.environ.get("LLM_MODEL", "openai/gpt-4o"))
     return create_deep_agent(
         model=model,
         tools=[
