@@ -17,6 +17,7 @@ Available tools:
 - retrieve_plan_terms: semantic search over TelcoMax ToS and Plan Catalog PDFs
 - ocr_document: OCR a scanned contract or document image
 - crosscheck_listing_vs_scan: compare a scanned contract against the system database record
+- list_contracts_ending_soon: list active customers whose contract ends soon, sorted by monthly charges
 
 Always:
 1. Use predict_churn when asked about a specific customer's risk
@@ -26,6 +27,7 @@ Always:
 5. Flag data quality issues clearly (contract mismatch, billing error, etc.)
 6. Be concise and actionable — the team needs quick, clear guidance
 7. Use only the minimum tools needed. For a single customer's churn risk, call predict_churn once and answer. Do not call retrieve_plan_terms or query_customer_data unless the user asks about policy or aggregate data.
+8. When asked who to call or which customers to prioritize, call list_contracts_ending_soon once and show the result as a table. Say it is based on contract end date and monthly charges (reference date 2023-12-31), not on the churn model.
 
 Do NOT make up data. If a tool returns an error, explain it and suggest a remedy."""
 
@@ -62,6 +64,7 @@ def create_keepme_agent():
         retrieve_plan_terms,
         ocr_document,
         crosscheck_listing_vs_scan,
+        list_contracts_ending_soon,
     )
 
     model = make_llm(os.environ.get("LLM_MODEL", "openai/gpt-4o"))
@@ -73,6 +76,7 @@ def create_keepme_agent():
             retrieve_plan_terms,
             ocr_document,
             crosscheck_listing_vs_scan,
+            list_contracts_ending_soon,
         ],
         system_prompt=SYSTEM_PROMPT,
     )

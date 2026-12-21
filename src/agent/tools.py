@@ -376,3 +376,55 @@ def crosscheck_listing_vs_scan(customer_id: str, scan_path: str) -> str:
         "status": "DISCREPANCIES FOUND" if mismatches else "OK — records match",
         "ocr_text_preview": ocr_text[:300] + ("…" if len(ocr_text) > 300 else ""),
     }, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Tool 6: list_contracts_ending_soon
+# ---------------------------------------------------------------------------
+
+REFERENCE_DATE = "2023-12-31"  # data tagihan berhenti di Desember 2023
+
+
+@tool
+def list_contracts_ending_soon(days: int = 90, limit: int = 10) -> str:
+    """List ACTIVE customers whose One year or Two year contract ends within
+    `days` days after the reference date 2023-12-31 (the last month in the data),
+    sorted by monthly charges, highest first.
+    Use this when the user asks who to call, which customers to prioritize,
+    or whose contract is ending soon.
+    This list is rule-based (contract end date + monthly charges), not a churn model score."""
+    days = max(1, min(int(days), 365))
+    limit = max(1, min(int(limit), 50))
+    conn = _get_db()
+    try:
+        df = pd.read_sql(
+            "SELECT c.customer_id, c.region, c.monthly_charges, "
+            "c.contract AS contract_in_customers, "
+            "ct.contract_type AS contract_in_contracts, ct.end_date, "
+            "CAST(julianday(ct.end_date) - julianday(?) AS INTEGER) AS days_left "
+            "FROM customers c "
+            "JOIN contracts ct ON c.customer_id = ct.customer_id "
+            "WHERE c.churn = 'No' "
+            "AND ct.contract_type IN ('One year', 'Two year') "
+            "AND julianday(ct.end_date) - julianday(?) BETWEEN 0 AND ? "
+            "ORDER BY c.monthly_charges DESC",
+            conn,
+            params=(REFERENCE_DATE, REFERENCE_DATE, days),
+        )
+    finally:
+        conn.close()
+
+    df["data_warning"] = (
+        df["contract_in_customers"] != df["contract_in_contracts"]
+    ).map({True: "contract type differs between tables - run crosscheck", False: ""})
+    cols = ["customer_id", "region", "monthly_charges", "contract_in_contracts",
+            "end_date", "days_left", "data_warning"]
+    return json.dumps({
+        "reference_date": REFERENCE_DATE,
+        "window_days": days,
+        "total_customers": int(len(df)),
+        "total_monthly_charges": round(float(df["monthly_charges"].sum()), 2),
+        "sorted_by": "monthly_charges, highest first",
+        "note": "Rule-based list. Churn model scores are not used because the synthetic churn labels are random.",
+        "customers": json.loads(df.head(limit)[cols].to_json(orient="records")),
+    }, indent=2)
