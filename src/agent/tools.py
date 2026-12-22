@@ -428,3 +428,160 @@ def list_contracts_ending_soon(days: int = 90, limit: int = 10) -> str:
         "note": "Rule-based list. Churn model scores are not used because the synthetic churn labels are random.",
         "customers": json.loads(df.head(limit)[cols].to_json(orient="records")),
     }, indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Tool 7: recommend_offer
+# ---------------------------------------------------------------------------
+
+# Sumber: TelcoMax_PlanCatalog.pdf (dibuat oleh scripts/generate_documents.py)
+PROMO_RULES = {
+    "LOYAL10": "10% discount for customers with 24+ months tenure. Auto-applied at renewal.",
+    "FIBER20": "20% off Fiber plans for the first year when upgrading from DSL.",
+}
+FIBER_BASIC_PRICE = 59.99  # Plan Catalog: Fiber Basic
+# Sumber: TelcoMax_ToS.pdf Section 4 (Early Termination Fee): (biaya dasar, lama kontrak dalam bulan)
+ETF_BASE = {"Two year": (200.0, 24), "One year": (100.0, 12), "Month-to-month": (0.0, 1)}
+APPROVAL_NOTE = "Draf - perlu disetujui staf retensi sebelum dikirim."
+
+
+def _months_left(end_date: str) -> int:
+    """Sisa bulan dari tanggal acuan sampai akhir kontrak (bulan yang belum penuh dihitung 1)."""
+    ref = pd.Timestamp(REFERENCE_DATE)
+    end = pd.Timestamp(end_date)
+    if end <= ref:
+        return 0
+    return (end.year - ref.year) * 12 + (end.month - ref.month) + (1 if end.day > ref.day else 0)
+
+
+@tool
+def recommend_offer(customer_id: str) -> str:
+    """Recommend a retention offer for ONE active customer (e.g. 'CUST_0042').
+    Returns JSON with: promos the customer qualifies for under the TelcoMax Plan Catalog
+    (with price after discount), the early termination fee (ETF) if they cancel now
+    per ToS Section 4, a data-quality check, and a WhatsApp draft built from a fixed template.
+    Use this when the user asks what offer to give a customer, how much it would cost
+    the customer to leave, or asks for a WhatsApp/SMS message to a customer."""
+    conn = _get_db()
+    try:
+        df = pd.read_sql(
+            "SELECT c.customer_id, c.churn, c.contract, c.tenure, c.monthly_charges, "
+            "c.internet_service, ct.contract_type, ct.end_date "
+            "FROM customers c "
+            "LEFT JOIN contracts ct ON c.customer_id = ct.customer_id "
+            "WHERE c.customer_id = ?",
+            conn,
+            params=(customer_id,),
+        )
+    finally:
+        conn.close()
+
+    if df.empty:
+        return json.dumps({"error": f"Customer {customer_id} not found in database"})
+
+    row = df.iloc[0]
+    if str(row["churn"]) == "Yes":
+        return json.dumps({
+            "customer_id": customer_id,
+            "status": "ALREADY_CHURNED",
+            "note": "Customer has already left. No retention offer or WhatsApp draft is generated.",
+        }, indent=2)
+
+    tenure = None if pd.isna(row["tenure"]) else int(row["tenure"])
+    bill = float(row["monthly_charges"] or 0)
+    internet = str(row["internet_service"] or "Unknown")
+    contract_c = str(row["contract"] or "Unknown")
+    contract_t = None if pd.isna(row["contract_type"]) else str(row["contract_type"])
+    end_date = None if pd.isna(row["end_date"]) else str(row["end_date"])[:10]
+
+    # Cek kualitas data
+    warnings = []
+    if contract_t is None:
+        warnings.append("No contract record found - ETF not calculated.")
+    elif contract_t != contract_c:
+        warnings.append(
+            f"Contract type differs: customers table says '{contract_c}', "
+            f"contracts table says '{contract_t}'. ETF not calculated - run crosscheck first."
+        )
+    data_check = "MISMATCH" if warnings else "OK"
+
+    # Biaya putus kontrak (ETF) sesuai ToS Section 4
+    etf = None
+    months = _months_left(end_date) if end_date else 0
+    if data_check == "OK" and end_date and contract_t in ETF_BASE:
+        base, term = ETF_BASE[contract_t]
+        etf = {
+            "contract_type": contract_t,
+            "contract_end_date": end_date,
+            "months_left": months,
+            "etf_if_cancel_now": round(base / term * months, 2),
+            "formula": f"${base:.0f} / {term} months x {months} months left",
+            "source": "TelcoMax_ToS.pdf Section 4",
+        }
+
+    # Promo dari katalog resmi
+    offers = []
+    if tenure is not None and tenure >= 24:
+        offers.append({
+            "code": "LOYAL10",
+            "terms": PROMO_RULES["LOYAL10"],
+            "price_before": round(bill, 2),
+            "price_after": round(bill * 0.90, 2),
+            "monthly_saving": round(bill * 0.10, 2),
+        })
+    if internet == "DSL":
+        offers.append({
+            "code": "FIBER20",
+            "terms": PROMO_RULES["FIBER20"],
+            "example_plan": "Fiber Basic",
+            "price_before": FIBER_BASIC_PRICE,
+            "price_after": round(FIBER_BASIC_PRICE * 0.80, 2),
+            "duration": "first 12 months",
+        })
+
+    # Draf WA dari template tetap (bukan buatan AI)
+    wa = None
+    if offers and data_check == "OK":
+        lines = [f"Halo Bapak/Ibu, kami dari tim pelanggan TelcoMax (ID pelanggan {customer_id})."]
+        has_loyal = False
+        for o in offers:
+            if o["code"] == "LOYAL10":
+                has_loyal = True
+                when = (f" saat perpanjangan kontrak ({end_date})"
+                        if data_check == "OK" and end_date and months > 0 else " saat perpanjangan")
+                lines.append(
+                    f"Terima kasih sudah berlangganan selama {tenure} bulan. "
+                    f"Anda berhak mendapat potongan 10% (kode LOYAL10){when}: "
+                    f"tagihan bulanan dari ${o['price_before']:.2f} menjadi ${o['price_after']:.2f}."
+                )
+            elif o["code"] == "FIBER20":
+                start = "Ada juga pilihan" if has_loyal else "Anda bisa"
+                lines.append(
+                    f"{start} upgrade dari DSL ke paket Fiber dengan potongan 20% "
+                    f"selama 12 bulan pertama (kode FIBER20)."
+                )
+        lines.append("Balas YA jika ingin kami bantu prosesnya.")
+        wa = " ".join(lines)
+
+    return json.dumps({
+        "customer_id": customer_id,
+        "reference_date": REFERENCE_DATE,
+        "profile": {
+            "contract": contract_c,
+            "contract_end_date": end_date,
+            "tenure_months": tenure,
+            "monthly_charges": round(bill, 2),
+            "internet_service": internet,
+        },
+        "data_check": data_check,
+        "warnings": warnings,
+        "eligible_promos": offers,
+        "not_applicable": {
+            "NEWCUST15": "only for new customers at sign-up",
+            "BUNDLE25": "only for customers switching from a competitor",
+        },
+        "early_termination_fee": etf,
+                "whatsapp_draft": wa or ("Draft held: contract data mismatch - run crosscheck first." if data_check == "MISMATCH" else "No catalog promo fits this customer - no draft generated. Escalate to a retention supervisor."),
+        "approval_note": APPROVAL_NOTE,
+        "source": "Promos: TelcoMax_PlanCatalog.pdf. ETF: TelcoMax_ToS.pdf Section 4. Rule-based, not a churn model score.",
+    }, indent=2)
